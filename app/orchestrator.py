@@ -102,6 +102,82 @@ class HttpReader:
 
 
 # ---------------------------------------------------------------- reconcile
+def _parse_generation(value: Any) -> int | None:
+    """宽容解析调用方带回的摘要世代：2 / "2" / "dg-2" / "gen:2" / RB-000002。"""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    s = str(value).strip().lower()
+    if not s:
+        return None
+    if s.isdigit():
+        return int(s)
+    for prefix in ("dg-", "gen-", "generation-", "epoch-", "gen:", "epoch:"):
+        if s.startswith(prefix):
+            tail = s[len(prefix):]
+            if tail.isdigit():
+                return int(tail)
+    if s.startswith("rb-"):
+        tail = s[3:]
+        if tail.isdigit():
+            # RB-000002 对应的新世代通常是 seq+1（初始世代为 1），仅作宽松尝试
+            return int(tail) + 1
+    return None
+
+
+def _ensure_digest_available(info: dict[str, Any], side: str) -> None:
+    if info.get("digest_state") == "rebuilding" or info.get("digest_available") is False:
+        rid = info.get("digest_rebuild_id")
+        raise ReconcileError(
+            "digest_unavailable",
+            f"{side} 边摘要重建中，核对须报摘要不可用；原单及名单不换，收银照现行单选库",
+            status_code=503,
+            extra={
+                "side": side,
+                "unavailable_sides": [side],
+                "digest_state": "rebuilding",
+                "digest_rebuilding": True,
+                "rebuild_id": rid,
+                "active_order_id": orders.get_active_order_id(db),
+            },
+        )
+
+
+def _fence_store_generation(sinfo: dict[str, Any]) -> None:
+    """发单前向门店复查：核对所读世代不能在读取后被停用。"""
+    try:
+        st = peer.digest_status(settings.store_url, "store")
+    except peer.PeerError:
+        # 门店不可达时沿用既有 peer 错误处理（502），不在此误发单
+        raise
+    if st.get("digest_state") == "rebuilding" or st.get("digest_available") is False:
+        raise ReconcileError(
+            "digest_unavailable",
+            "发单前发现门店摘要已进入重建，不能凭刚才读到的摘要发单；原单及名单保留",
+            status_code=503,
+            extra={"side": "store", "digest_state": "rebuilding",
+                   "rebuild_id": st.get("active_rebuild_id") or st.get("digest_rebuild_id")},
+        )
+    current = int(st.get("digest_epoch") or st.get("digest_generation") or 1)
+    read_epoch = int(sinfo.get("digest_epoch") or sinfo.get("digest_generation") or 1)
+    if current != read_epoch:
+        raise ReconcileError(
+            "digest_generation_stale",
+            "门店核对所读摘要世代已停用（新摘要已启用），不能凭那份旧摘要发单",
+            status_code=409,
+            extra={
+                "side": "store",
+                "expected_generation": read_epoch,
+                "digest_generation_expected": read_epoch,
+                "current_generation": current,
+                "digest_generation_current": current,
+                "stale": True,
+                "deactivated": True,
+            },
+        )
+
+
 def _child_keys(level: int, prefix: str) -> list[dict[str, Any]]:
     child_level = level + 1
     if level == 0:
@@ -109,17 +185,59 @@ def _child_keys(level: int, prefix: str) -> list[dict[str, Any]]:
     return [{"level": child_level, "prefix": prefix + c} for c in digests.HEX]
 
 
-def run_reconcile(*, issue: bool = True) -> dict[str, Any]:
+def run_reconcile(*, issue: bool = True, expected_generation: Any = None) -> dict[str, Any]:
     if settings.role != "central":
         # 任意一边的 /reconcile 都可用：门店侧直接转发给中心编排
-        return peer._request("POST", f"{settings.central_url}/reconcile?issue={'true' if issue else 'false'}",
-                              side="central", retries=1)
+        try:
+            return peer._request(
+                "POST",
+                f"{settings.central_url}/reconcile?issue={'true' if issue else 'false'}",
+                side="central",
+                retries=1,
+                json={"digest_generation": expected_generation} if expected_generation is not None else {},
+            )
+        except peer.PeerError as exc:
+            body = exc.body if isinstance(exc.body, dict) else {}
+            if body.get("error") in ("digest_unavailable", "digest_generation_stale"):
+                raise ReconcileError(
+                    str(body.get("error")),
+                    str(body.get("detail") or body.get("message") or exc),
+                    status_code=int(exc.status_code or 503),
+                    extra=body,
+                ) from exc
+            raise
+
+    expected_gen = _parse_generation(expected_generation)
 
     central = LocalReader()
     store = HttpReader("store", settings.store_url)
     cinfo = central.open()
     try:
+        _ensure_digest_available(cinfo, "central")
+    except ReconcileError:
+        central.close()
+        raise
+    if expected_gen is not None and int(cinfo.get("digest_epoch", 1)) != expected_gen:
+        central.close()
+        raise ReconcileError(
+            "digest_generation_stale",
+            "调用方指定的摘要世代已不是当前世代（旧摘要可能已停用），不能凭旧摘要发单",
+            status_code=409,
+            extra={
+                "expected_generation": expected_gen,
+                "digest_generation_expected": expected_gen,
+                "read_generation": cinfo.get("digest_epoch"),
+                "current_generation": cinfo.get("digest_epoch"),
+                "stale": True,
+                "deactivated": True,
+            },
+        )
+    try:
         sinfo = store.open()
+        _ensure_digest_available(sinfo, "store")
+    except ReconcileError:
+        central.close()
+        raise
     except Exception:
         central.close()
         raise
@@ -215,6 +333,10 @@ def run_reconcile(*, issue: bool = True) -> dict[str, Any]:
         "budget_reads": DIGEST_READ_BUDGET,
         "central_versions": cinfo,
         "store_versions": sinfo,
+        "digest_generation": cinfo.get("digest_epoch", 1),
+        "digest_epoch": cinfo.get("digest_epoch", 1),
+        "central_digest_generation": cinfo.get("digest_epoch", 1),
+        "store_digest_generation": sinfo.get("digest_epoch", 1),
         **stats,
     }
 
@@ -229,6 +351,9 @@ def run_reconcile(*, issue: bool = True) -> dict[str, Any]:
         result["message"] = "issue=false，仅核对未发单"
         return result
 
+    # 发单前栅栏：门店世代不得在“读到之后”被停用；中心侧在 insert 事务内复查
+    _fence_store_generation(sinfo)
+
     try:
         order = orders.insert_order(
             db,
@@ -236,7 +361,16 @@ def run_reconcile(*, issue: bool = True) -> dict[str, Any]:
             store_versions=sinfo,
             diffs=diffs,
             read_stats=stats,
+            expected_central_epoch=int(cinfo.get("digest_epoch") or 1),
         )
+    except orders.DigestFenceError as exc:
+        result.update({"ok": False, "issued": False, "order": orders.load_order(db)})
+        raise ReconcileError(
+            exc.code,
+            exc.message,
+            status_code=exc.status_code,
+            extra={**result, **stats, **exc.extra},
+        ) from exc
     except RuntimeError as exc:
         # 发单失败：保留原单及名单
         result.update({"ok": False, "issued": False, "order": orders.load_order(db)})

@@ -138,6 +138,17 @@ def is_fail_armed_and_clear(db: Database) -> bool:
         return armed
 
 
+class DigestFenceError(RuntimeError):
+    """发单前的摘要世代栅栏失败：核对所读世代已停用，或摘要正在重建。"""
+
+    def __init__(self, code: str, message: str, *, status_code: int = 409, extra: dict | None = None):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.status_code = status_code
+        self.extra = extra or {}
+
+
 def insert_order(
     db: Database,
     *,
@@ -145,6 +156,7 @@ def insert_order(
     store_versions: dict[str, int],
     diffs: list[dict[str, Any]],
     read_stats: dict[str, Any],
+    expected_central_epoch: int | None = None,
 ) -> dict[str, Any]:
     """新单与名单在同一事务内一并替换；active_order_id 原子指向新单。"""
     if is_fail_armed_and_clear(db):
@@ -152,6 +164,34 @@ def insert_order(
         raise RuntimeError("simulated order issuance failure (drill_fail_next_order)")
 
     with db.tx() as conn:
+        # 摘要世代栅栏（中心侧，事务内复查，关闭 check-then-insert 竞态）：
+        # 核对读到的那个世代若已被重建启用而停用（epoch 前进），或重建已开始
+        # （digest_state=rebuilding），一律不得凭旧摘要发单，原单/名单不动。
+        cur_epoch = int(Database.get_meta(conn, "digest_epoch", "1") or "1")
+        cur_state = Database.get_meta(conn, "digest_state", "ready") or "ready"
+        if cur_state == "rebuilding":
+            rid = Database.get_meta(conn, "digest_rebuild_active_id")
+            raise DigestFenceError(
+                "digest_unavailable",
+                "摘要重建已开始，核对须报摘要不可用，不能发单；原单及名单保留",
+                status_code=503,
+                extra={"digest_state": "rebuilding", "rebuild_id": rid},
+            )
+        if expected_central_epoch is not None and int(expected_central_epoch) != cur_epoch:
+            raise DigestFenceError(
+                "digest_generation_stale",
+                "核对所读的摘要世代已停用（新摘要已启用），不能凭那份旧摘要发单；原单及名单保留",
+                status_code=409,
+                extra={
+                    "expected_generation": int(expected_central_epoch),
+                    "digest_generation_expected": int(expected_central_epoch),
+                    "current_generation": cur_epoch,
+                    "digest_generation_current": cur_epoch,
+                    "stale": True,
+                    "deactivated": True,
+                },
+            )
+
         seq_row = conn.execute("SELECT COALESCE(MAX(seq),0)+1 AS s FROM orders").fetchone()
         seq = int(seq_row["s"])
         order_id = f"ORD-{seq:06d}"

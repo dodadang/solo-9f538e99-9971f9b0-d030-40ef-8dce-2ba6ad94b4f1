@@ -89,6 +89,23 @@ def freshness(base_url: str, side: str, since_user_seq: int) -> dict[str, Any]:
     )
 
 
+# ---------- digest generation / rebuild ----------
+def digest_status(base_url: str, side: str) -> dict[str, Any]:
+    return _request("GET", f"{base_url}/internal/digest/status", side=side, retries=1)
+
+
+def rebuild_start(base_url: str, side: str, payload: dict[str, Any]) -> dict[str, Any]:
+    return _request(
+        "POST", f"{base_url}/internal/digest/rebuild/start", side=side, json=payload
+    )
+
+
+def rebuild_step(base_url: str, side: str, payload: dict[str, Any]) -> dict[str, Any]:
+    return _request(
+        "POST", f"{base_url}/internal/digest/rebuild/step", side=side, json=payload
+    )
+
+
 def internal_write(base_url: str, side: str, product_id: int, spec: dict[str, Any]) -> dict[str, Any]:
     return _request(
         "POST", f"{base_url}/internal/products/{product_id}/write", side=side, json=spec

@@ -118,6 +118,77 @@ CREATE TABLE IF NOT EXISTS order_items (
     PRIMARY KEY (order_id, product_id)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_items_order ON order_items(order_id);
+
+-- 摘要重建：持久化重建号与逐步进度（重启后可凭 rebuild_id 继续）
+CREATE TABLE IF NOT EXISTS digest_rebuild_jobs (
+    rebuild_id TEXT PRIMARY KEY,
+    seq INTEGER NOT NULL UNIQUE,
+    role TEXT NOT NULL DEFAULT 'central',
+    status TEXT NOT NULL,                     -- running | ready | completed | aborted | failed
+    phase TEXT NOT NULL,                      -- scan_products | catchup_log | ready | activating | completed
+    step_no INTEGER NOT NULL DEFAULT 0,
+    batch_size INTEGER NOT NULL DEFAULT 64,
+    cursor_id INTEGER NOT NULL DEFAULT 1,     -- 下一个待点查商品号
+    scanned_ids INTEGER NOT NULL DEFAULT 0,
+    product_hits INTEGER NOT NULL DEFAULT 0,
+    product_empty INTEGER NOT NULL DEFAULT 0,
+    log_cursor_seq INTEGER NOT NULL DEFAULT 0,-- 已重放到的 change_log.seq
+    log_reads INTEGER NOT NULL DEFAULT 0,
+    start_global_version INTEGER NOT NULL DEFAULT 0,
+    start_user_version INTEGER NOT NULL DEFAULT 0,
+    activated_global_version INTEGER NOT NULL DEFAULT 0,
+    generation INTEGER NOT NULL DEFAULT 1,
+    reads_total INTEGER NOT NULL DEFAULT 0,
+    last_step_reads INTEGER NOT NULL DEFAULT 0,
+    last_product_reads INTEGER NOT NULL DEFAULT 0,
+    last_log_reads INTEGER NOT NULL DEFAULT 0,
+    last_empty_reads INTEGER NOT NULL DEFAULT 0,
+    root_hash TEXT,
+    original_root_hash TEXT,
+    error TEXT,
+    note TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT,
+    ready_at TEXT,
+    activated_at TEXT,
+    completed_at TEXT
+);
+
+-- 重建中的新一代摘要（启用前不影响核对所用的 digest_nodes）
+CREATE TABLE IF NOT EXISTS digest_rebuild_nodes (
+    rebuild_id TEXT NOT NULL,
+    level INTEGER NOT NULL,
+    prefix TEXT NOT NULL,
+    hash TEXT NOT NULL,
+    dcount INTEGER NOT NULL DEFAULT 0,
+    updated_seq INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (rebuild_id, level, prefix)
+) WITHOUT ROWID;
+
+-- 开工时原摘要的冻结副本，供排障查看
+CREATE TABLE IF NOT EXISTS digest_original_nodes (
+    rebuild_id TEXT NOT NULL,
+    level INTEGER NOT NULL,
+    prefix TEXT NOT NULL,
+    hash TEXT NOT NULL,
+    dcount INTEGER NOT NULL DEFAULT 0,
+    updated_seq INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (rebuild_id, level, prefix)
+) WITHOUT ROWID;
+
+-- 摘要世代：每次启用新摘要就换代，旧世代立即停用（发单栅栏）
+CREATE TABLE IF NOT EXISTS digest_generations (
+    generation INTEGER PRIMARY KEY,
+    rebuild_id TEXT,
+    status TEXT NOT NULL,                     -- active | retired
+    is_active INTEGER NOT NULL DEFAULT 0,
+    root_hash TEXT,
+    dcount INTEGER NOT NULL DEFAULT 0,
+    global_version INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    activated_at TEXT,
+    retired_at TEXT
+);
 """
 
 
@@ -205,6 +276,10 @@ class Database:
                 "order_items",
                 "orders",
                 "repair_applies",
+                "digest_rebuild_nodes",
+                "digest_original_nodes",
+                "digest_rebuild_jobs",
+                "digest_generations",
                 "digest_nodes",
                 "change_log",
                 "products",
@@ -256,10 +331,22 @@ class Database:
         # 读一次 meta，确保快照已经建立，且版本与随后读到的摘要处于同一时点
         gv = self.global_version(conn)
         uv = self.user_version(conn)
+        digest_state = self.get_meta(conn, "digest_state", "ready") or "ready"
+        digest_epoch = int(self.get_meta(conn, "digest_epoch", "1") or "1")
+        digest_rebuild_id = self.get_meta(conn, "digest_rebuild_active_id")
         snap = Snapshot(sid, conn)
         with self._snap_registry_lock:
             self._snapshots[sid] = snap
-        return {"snapshot_id": sid, "global_version": gv, "user_version": uv}
+        return {
+            "snapshot_id": sid,
+            "global_version": gv,
+            "user_version": uv,
+            "digest_state": digest_state,
+            "digest_available": digest_state != "rebuilding",
+            "digest_epoch": digest_epoch,
+            "digest_generation": digest_epoch,
+            "digest_rebuild_id": digest_rebuild_id,
+        }
 
     def snapshot(self, sid: str) -> Snapshot:
         with self._snap_registry_lock:

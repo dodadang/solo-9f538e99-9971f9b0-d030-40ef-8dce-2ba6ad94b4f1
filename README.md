@@ -146,6 +146,65 @@ curl -s -X POST $C/drill/fail-next-order -d '{}'  # 武装“下一次发单失�
 
 ---
 
+## 3.5 摘要缺项 / 哈希有误：凭重建号逐步重建（每步 ≤64）
+
+中心（或任一边）**商品实价 `products` 与变更流水 `change_log` 完好，但核对用的
+`digest_nodes` 缺项或哈希错误**时，在 `/docs`（tag `25-摘要重建`）操作：
+
+```bash
+C=http://localhost:8000
+# 1) 启动重建，拿到重建号 RB-000001（同时冻结一份“开工时原摘要”供排障）
+RID=$(curl -s -X POST $C/digest/rebuild/start -H 'Content-Type: application/json' -d '{}' \
+      | python3 -c 'import sys,json;print(json.load(sys.stdin)["rebuild_id"])')
+
+# 2) 凭重建号逐步推进；每次调用对“商品记录/变更流水”的实读合计 <=64，
+#    按商品号 1..4096 逐个点查，查空也计 1 条（空库首步 reads=empty_reads=64）。
+curl -s -X POST $C/digest/rebuild/$RID/step -H 'Content-Type: application/json' -d '{}'
+#    也可：POST /digest/rebuild/step  body {"rebuild_id":"RB-000001"}
+#    进度：GET /digest/rebuild/$RID （重启后重建号仍在，可继续 step）
+
+# 3) 一直 step 到 status=completed；或直接 /finish（服务端连续跑完，内部每步仍 ≤64）
+curl -s -X POST $C/digest/rebuild/$RID/finish -d '{}'
+```
+
+规则与响应字段（均有大量别名）：
+
+- **读数口径**：step 响应顶层 `reads=actual_reads=read_count=step_reads` 为本步实读，
+  `empty_reads/product_reads/log_reads` 为本步分类读数，`reads_total` 为累计；
+  `progress` 内有 `processed/scanned/products_total/percent/cursor_id/next_product_id` 等。
+  商品扫描固定 4096 次点查（`4096/64=64` 个扫描步），流水追平阶段每条流水计 1、
+  关联商品点查（含查空）再计 1，单步合计硬上限 64（`batch_size` 再大也钳到 64）。
+- **以实价+流水为准**：叶摘要全部由 `products` 重算；开工后发生的变动通过重放
+  `seq > start_global_version` 的 `change_log` 追平。启用事务为 `BEGIN IMMEDIATE`，
+  在同一事务内追平到当前 `MAX(seq)`、全量重算内部节点、`DELETE+INSERT...SELECT`
+  原子换入 `digest_nodes` 并把 `digest_epoch/generation` +1。因此新摘要反映**启用时
+  已提交的全部商品变动**。
+- **期间写操作一切照常**：改价/上架/下架仍只在原写事务内写固定 4 条摘要，
+  单商品总行写仍为 7（补写 8），`≤16`；重建不向商品写事务追加行。
+- **核对不可用**：只要本边 `digest_state=rebuilding`，`POST /reconcile` 及所有别名
+  一律 **503 `digest_unavailable`**（门店重建时中心编排会指明 `side=store`，
+  门店端口转发也保留 503）。此路径不写任何单据，**原单与名单不换**；
+  `/cashier` 照旧按当前 active 单路由。
+- **世代栅栏**：`GET /digest/generation` 给当前 `digest_generation/epoch` 与
+  `token=dg-<n>`。核对在快照开启时钉住两边世代；发单事务内复查中心世代，发单前
+  再查门店世代。若核对读到的世代事后被重建启用而停用（epoch 前进 / 状态重建中），
+  发单被拒（**409 `digest_generation_stale`** 或 503 `digest_unavailable`），
+  原单/名单保留。也可在 `/reconcile` body/query 或 `X-Digest-Generation` 头中
+  带回 `digest_generation/generation/epoch/digest_token` 做显式栅栏。
+- **原摘要排障视图**：启动时把当时的 `digest_nodes` 冻结复制到
+  `digest_original_nodes`。`GET /digest/original/root`、
+  `/digest/original/product/{id}`（或 `GET /digest/root?original=1`、
+  `?source=original`、`?generation=original`）可查看开工时摘要；普通
+  `GET /digest/root` 仍看当前活动摘要。
+- **失败/重启**：每个成功 step 在同一事务提交进度与重建节点；step 内异常整体回滚，
+  进度停在上次提交点（可用 `POST /drill/fail-next-rebuild-step` 演练）。
+  任务、节点、冻结副本、世代全部在 SQLite，重启后 `GET /digest/rebuild/{rid}`
+  与继续 step 即可。`POST /digest/rebuild/{rid}/abort` 可放弃重建并恢复核对开关。
+- 完工后再核对，读数预算**仍是合计 512**（空树两边 root 一致时实读 2）。
+- 自测：`python3 scripts/rebuild_check.py`（53 项断言，含真实双重启续建）。
+
+---
+
 ## 4. 单据状态机与收银来源
 
 ```
@@ -203,6 +262,8 @@ curl -s -X POST $C/drill/fail-next-order -d '{}'  # 武装“下一次发单失�
 | 收银对单 | `GET /cashier?ids=`、`/cashier/sheet`、`/cashier/item/{id}`、`POST /cashier/check` |
 | 故障演练 | `POST /drill/lost-ack`、`POST /drill/fail-next-order` |
 | 摘要观察 | `GET /digest/root`、`GET /digest/product/{id}`、`GET /stats` |
+| 摘要重建（64/步） | `POST /digest/rebuild/start`、`POST /digest/rebuild/{id}/step`、`GET /digest/rebuild/{id}`、`POST /digest/rebuild/{id}/finish`、`POST /digest/rebuild/{id}/activate`、`GET /digest/status`、`GET /digest/generation` |
+| 开工时原摘要 | `GET /digest/original/root`、`GET /digest/original/product/{id}`、`GET /digest/root?original=1` |
 | 运维 | `GET /`（接口索引）、`GET /ui`（演练台）、`/docs`、`/health`、`/version`、`POST /admin/reset` |
 
 写接口的 `side/target` 取值：`local`（默认，只写收到请求的这个服务）、
@@ -248,6 +309,7 @@ app/
   config.py       # 环境配置与常量(4096/3/512/16)
   db.py           # SQLite、WAL/FULL、事务、快照会话
   digests.py      # 16叉摘要树：哈希、路径重建、点查
+  rebuild.py      # 摘要重建：重建号/逐步64读/冻结原摘要/世代栅栏/原子启用
   utils.py        # 价格换算、side 归一、序列化
   service.py      # 本边商品写、幂等条件补写、台账、freshness
   orders.py       # 单据/名单事务、原子换单、序列化

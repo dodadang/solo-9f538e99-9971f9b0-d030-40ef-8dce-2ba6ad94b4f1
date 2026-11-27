@@ -9,6 +9,7 @@ PRODUCT_MAX = 4096
 MAX_DIFFERENCES = 3          # 差异不超过 3 处才允许自动发单
 DIGEST_READ_BUDGET = 512     # 两边摘要读取合计最多 512 条（查空也算）
 MAX_DIGEST_WRITES_PER_CHANGE = 16  # 改动一个商品，每边最多写 16 条
+REBUILD_STEP_READ_LIMIT = 64      # 摘要重建每步最多读 64 条（商品记录/变更流水合计，查空也计）
 
 
 def _bool(name: str, default: bool = False) -> bool:

@@ -8,12 +8,13 @@ from fastapi import Body, FastAPI, Path, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
 
-from . import digests, orders, orchestrator, peer, service
+from . import digests, orders, orchestrator, peer, rebuild, service
 from .config import (
     DIGEST_READ_BUDGET,
     MAX_DIFFERENCES,
     PRODUCT_MAX,
     PRODUCT_MIN,
+    REBUILD_STEP_READ_LIMIT,
     settings,
 )
 from .db import db
@@ -47,15 +48,53 @@ app.add_middleware(
 # ---------------------------------------------------------------- error mapping
 @app.exception_handler(orchestrator.ReconcileError)
 async def reconcile_error_handler(_: Request, exc: orchestrator.ReconcileError):
-    content: dict[str, Any] = {
+    content: dict[str, Any] = {}
+    content.update(exc.extra)
+    # 规范错误码最后写入，避免 extra 内同名字段（如 jobs.error 列）覆盖
+    content.update({
         "ok": False,
         "error": exc.code,
         "code": exc.code,
+        "error_code": exc.code.upper(),
         "detail": exc.message,
         "message": exc.message,
-    }
-    content.update(exc.extra)
+    })
+    aliases = _ERROR_ALIASES.get(exc.code)
+    if aliases:
+        content["error_aliases"] = aliases
+        content["reason"] = aliases[1] if len(aliases) > 1 else exc.code
     return JSONResponse(status_code=exc.status_code, content=content)
+
+
+@app.exception_handler(rebuild.RebuildError)
+async def rebuild_error_handler(_: Request, exc: rebuild.RebuildError):
+    content: dict[str, Any] = {}
+    content.update(exc.extra)
+    content.update({
+        "ok": False,
+        "error": exc.code,
+        "code": exc.code,
+        "error_code": exc.code.upper(),
+        "detail": exc.message,
+        "message": exc.message,
+    })
+    aliases = _ERROR_ALIASES.get(exc.code)
+    if aliases:
+        content["error_aliases"] = aliases
+    return JSONResponse(status_code=exc.status_code, content=content)
+
+
+_ERROR_ALIASES: dict[str, list[str]] = {
+    "digest_unavailable": [
+        "digest_unavailable", "digest_rebuilding", "digest_not_available",
+        "digest_rebuild_in_progress", "rebuild_in_progress", "digest_state_rebuilding",
+    ],
+    "digest_generation_stale": [
+        "digest_generation_stale", "digest_generation_changed", "digest_deactivated",
+        "stale_digest_generation", "digest_epoch_mismatch", "old_digest_generation_deactivated",
+    ],
+    "rebuild_not_found": ["rebuild_not_found", "rebuild_id_not_found", "unknown_rebuild", "no_such_rebuild"],
+}
 
 
 @app.exception_handler(peer.PeerError)
@@ -86,12 +125,18 @@ def root():
             "max_differences_for_order": MAX_DIFFERENCES,
             "digest_read_budget_total": DIGEST_READ_BUDGET,
             "max_digest_writes_per_product_change": 16,
+            "rebuild_step_read_limit": REBUILD_STEP_READ_LIMIT,
         },
         "endpoints": {
             "change_price": "POST /products/{product_id}/price",
             "delist": "POST /products/{product_id}/delist",
             "actual": "GET /products/{product_id}/actual",
             "reconcile": "POST /reconcile",
+            "digest_rebuild_start": "POST /digest/rebuild/start",
+            "digest_rebuild_step": "POST /digest/rebuild/{rebuild_id}/step",
+            "digest_rebuild_status": "GET /digest/rebuild/{rebuild_id}",
+            "digest_status": "GET /digest/status",
+            "digest_original_root": "GET /digest/original/root",
             "latest_order": "GET /orders/latest",
             "cashier": "GET /cashier?ids=1,2,3",
             "sync_latest": "POST /sync",
@@ -139,16 +184,109 @@ def reset():
     return {"ok": True, "role": settings.role, "reset": True}
 
 
-@app.get("/digest/root", tags=["20-核对发单"], summary="本边根摘要（点查一次计一条读数，查空也算）")
-def digest_root():
+def _wants_original(request: Request, source: str | None, original: Any) -> tuple[bool, str | None]:
+    """识别“查看开工时原摘要”的各种参数写法，返回 (是否冻结副本, 指定 rebuild_id)。"""
+    qp = request.query_params
+    flag_names = ("original", "frozen", "at_start", "start", "baseline", "initial", "old")
+    wants = False
+    for k in flag_names:
+        if qp.get(k) not in (None, "", "0", "false", "False"):
+            wants = True
+    if original not in (None, False, 0, "0", "false", "False"):
+        wants = True
+    src = (
+        source
+        or qp.get("source")
+        or qp.get("view")
+        or qp.get("at")
+        or qp.get("generation")
+        or qp.get("which")
+        or qp.get("kind")
+        or qp.get("digest")
+        or ""
+    ).strip().lower()
+    rid = qp.get("rebuild_id") or qp.get("rid") or qp.get("rebuild")
+    if src in ("original", "start", "frozen", "baseline", "initial", "old", "开工", "开工时"):
+        wants = True
+    if src and src not in ("active", "current", "new", "live", "now", "true", "1", "ready") and (
+        src.startswith("RB-") or src in ("orig",)
+    ):
+        wants = True
+        if src.startswith("RB-"):
+            rid = src
+    return wants, rid
+
+
+_LIVE_DIGEST_VIEWS = {"active", "current", "new", "live", "now", "live_digest"}
+
+
+def _digest_default_frozen_rid(request: Request, source: str | None) -> str | None:
+    """无显式视图偏好时：若有进行中的重建，默认返回开工时冻结摘要。"""
+    src = (source or request.query_params.get("source") or request.query_params.get("view") or "").strip().lower()
+    if src in _LIVE_DIGEST_VIEWS:
+        return None
+    for k in ("live", "current", "active_digest"):
+        if request.query_params.get(k) not in (None, "", "0", "false"):
+            return None
+    return rebuild.active_rebuild_id(db)
+
+
+@app.get("/digest/root", tags=["20-核对发单"], summary="本边根摘要（重建中默认给开工时冻结摘要；?source=active 看当前活动摘要；?original=1 显式冻结）")
+def digest_root(request: Request, original: str | None = Query(default=None), source: str | None = Query(default=None)):
+    wants_orig, rid = _wants_original(request, source, original)
+    frozen_rid = rid if wants_orig else _digest_default_frozen_rid(request, source)
+    if wants_orig or frozen_rid:
+        use_rid = rid if wants_orig else frozen_rid
+        node = rebuild.read_original_node(db, use_rid, 0, "")
+        return {
+            "role": settings.role,
+            "view": "original_at_start",
+            "frozen_during_rebuild": not wants_orig,
+            "node": node,
+            "reads": 1,
+        }
     with db.read_tx() as conn:
         node = digests.read_digest(conn, 0, "")
-    return {"role": settings.role, "node": node, "reads": 1}
+    st = rebuild.current_status(db)
+    return {
+        "role": settings.role,
+        "view": "active",
+        "node": node,
+        "reads": 1,
+        "digest_epoch": st["digest_epoch"],
+        "digest_generation": st["digest_generation"],
+        "digest_state": st["digest_state"],
+        "digest_available": st["digest_available"],
+    }
 
 
-@app.get("/digest/product/{product_id}", tags=["20-核对发单"], summary="本商品对应的 叶/两级节点/根 摘要")
-def digest_for_product(product_id: int = Path(..., ge=1, le=PRODUCT_MAX)):
+@app.get("/digest/product/{product_id}", tags=["20-核对发单"], summary="本商品对应的 叶/两级节点/根 摘要（重建中默认开工时视图；?source=active 看当前）")
+def digest_for_product(
+    request: Request,
+    product_id: int = Path(..., ge=1, le=PRODUCT_MAX),
+    original: str | None = Query(default=None),
+    source: str | None = Query(default=None),
+):
     key = digests.slot_hex(product_id)
+    wants_orig, rid = _wants_original(request, source, original)
+    frozen_rid = rid if wants_orig else _digest_default_frozen_rid(request, source)
+    if wants_orig or frozen_rid:
+        use_rid = rid if wants_orig else frozen_rid
+        nodes = [
+            rebuild.read_original_node(db, use_rid, 3, key),
+            rebuild.read_original_node(db, use_rid, 2, key[:2]),
+            rebuild.read_original_node(db, use_rid, 1, key[0]),
+            rebuild.read_original_node(db, use_rid, 0, ""),
+        ]
+        return {
+            "role": settings.role,
+            "view": "original_at_start",
+            "frozen_during_rebuild": not wants_orig,
+            "rebuild_id": (nodes[0] or {}).get("rebuild_id") or use_rid,
+            "product_id": product_id,
+            "slot_hex": key,
+            "nodes": nodes,
+        }
     with db.read_tx() as conn:
         nodes = [
             digests.read_digest(conn, 3, key),
@@ -158,12 +296,469 @@ def digest_for_product(product_id: int = Path(..., ge=1, le=PRODUCT_MAX)):
         ]
     return {
         "role": settings.role,
+        "view": "active",
         "product_id": product_id,
         "slot_hex": key,
         "nodes": nodes,
         "digest_writes_per_product_change": 4,
         "write_limit_per_product_change": 16,
     }
+
+
+# ---------------------------------------------------------------- digest rebuild
+def _pick_rid(body: dict[str, Any] | None, *extra: Any) -> str | None:
+    for v in extra:
+        if v not in (None, ""):
+            return str(v)
+    if body:
+        for k in ("rebuild_id", "rebuild_no", "rid", "id", "rebuild", "task_id", "job_id", "uuid"):
+            v = body.get(k)
+            if v not in (None, ""):
+                return str(v)
+    return None
+
+
+def _pick_batch(body: dict[str, Any] | None, query_limit: Any = None) -> Any:
+    if query_limit is not None:
+        return query_limit
+    if body:
+        for k in ("batch_size", "step_size", "per_step", "limit", "max_reads", "chunk", "take"):
+            if body.get(k) is not None:
+                return body.get(k)
+    return None
+
+
+def _rebuild_targets(query_side: str | None, body: dict[str, Any] | None) -> list[str]:
+    target = normalize_target(query_side or (body or {}).get("target") or (body or {}).get("side"), body)
+    if target == "local":
+        return [settings.role]
+    if target == "central":
+        return ["central"]
+    if target == "store":
+        return ["store"]
+    return ["central", "store"]
+
+
+def _remote_base(side: str) -> str:
+    return settings.central_url if side == "central" else settings.store_url
+
+
+@app.get("/digest/status", tags=["25-摘要重建"], summary="摘要可用状态与当前世代（epoch/generation）")
+def digest_status_public():
+    return rebuild.current_status(db)
+
+
+@app.get("/digest/generation", tags=["25-摘要重建"], include_in_schema=False)
+def digest_generation_alias():
+    st = rebuild.current_status(db)
+    return {
+        "ok": True,
+        "role": settings.role,
+        "digest_generation": st["digest_generation"],
+        "generation": st["generation"],
+        "digest_epoch": st["digest_epoch"],
+        "epoch": st["epoch"],
+        "digest_state": st["digest_state"],
+        "digest_available": st["digest_available"],
+        "token": f"dg-{st['digest_epoch']}",
+        "digest_token": f"dg-{st['digest_epoch']}",
+        "root_hash": st["root_hash"],
+    }
+
+
+@app.post("/digest/rebuild/start", tags=["25-摘要重建"], summary="启动摘要重建：冻结开工时原摘要，返回重建号 rebuild_id")
+def digest_rebuild_start(
+    body: dict[str, Any] | None = Body(default=None),
+    side: str | None = Query(default=None, description="local(默认)|central|store|both"),
+):
+    body = body or {}
+    rid = _pick_rid(body)
+    batch = _pick_batch(body)
+    reason = body.get("reason")
+    targets = _rebuild_targets(side, body)
+
+    result: dict[str, Any] = {}
+    remote: dict[str, Any] = {}
+    for sd in targets:
+        if sd == settings.role:
+            result = rebuild.start_rebuild(db, rebuild_id=rid, batch_size=batch, reason=reason)
+            rid = result["rebuild_id"]
+        else:
+            try:
+                remote[sd] = peer.rebuild_start(
+                    _remote_base(sd), sd,
+                    {"rebuild_id": rid, "batch_size": batch, "reason": reason},
+                )
+                rid = remote[sd].get("rebuild_id") or rid
+            except peer.PeerError as exc:
+                remote[sd] = {"ok": False, "error": "peer_unavailable", "detail": str(exc)}
+    if remote:
+        result["remote"] = remote
+        result["sides"] = {settings.role: {"rebuild_id": result.get("rebuild_id")}, **remote}
+        result.setdefault("rebuild_id", rid)
+    result.setdefault("ok", True)
+    return result
+
+
+# 静态 /step 必须在 /digest/rebuild/{rebuild_id} 之前注册，避免被路径参数吞掉
+@app.post("/digest/rebuild/step", tags=["25-摘要重建"], summary="凭重建号推进一步（商品/流水实读合计≤64，查空也计）")
+def digest_rebuild_step_flat(
+    request: Request,
+    body: dict[str, Any] | None = Body(default=None),
+    rebuild_id: str | None = Query(default=None),
+    rid_q: str | None = Query(default=None, alias="rid"),
+    limit: int | None = Query(default=None),
+):
+    body = body or {}
+    rid = _pick_rid(body, rebuild_id, rid_q, request.query_params.get("rebuild_no"))
+    batch = _pick_batch(body, limit)
+    side = body.get("side") or body.get("target") or request.query_params.get("side")
+    return _do_step(rid, batch, side, body)
+
+
+@app.post("/digest/rebuild/{rebuild_id}/step", tags=["25-摘要重建"], summary="按路径重建号推进一步")
+def digest_rebuild_step_path(
+    rebuild_id: str,
+    request: Request,
+    body: dict[str, Any] | None = Body(default=None),
+    limit: int | None = Query(default=None),
+):
+    body = body or {}
+    batch = _pick_batch(body, limit)
+    side = body.get("side") or body.get("target") or request.query_params.get("side")
+    return _do_step(rebuild_id, batch, side, body)
+
+
+@app.post("/digest/rebuild/{rebuild_id}/advance", tags=["25-摘要重建"], summary="/step 别名：推进一步")
+def digest_rebuild_advance(rebuild_id: str, request: Request, body: dict | None = Body(None)):
+    body = body or {}
+    return _do_step(rebuild_id, _pick_batch(body), body.get("side") or request.query_params.get("side"), body)
+
+
+@app.post("/digest/rebuild/{rebuild_id}/next", tags=["25-摘要重建"], include_in_schema=False)
+def digest_rebuild_next(rebuild_id: str, body: dict | None = Body(None)):
+    body = body or {}
+    return _do_step(rebuild_id, _pick_batch(body), body.get("side"), body)
+
+
+def _do_step(rid: str | None, batch: Any, side: Any, body: dict[str, Any] | None = None) -> dict[str, Any]:
+    targets = _rebuild_targets(str(side) if side else None, body)
+    result: dict[str, Any] = {}
+    remote: dict[str, Any] = {}
+    for sd in targets:
+        if sd == settings.role:
+            result = rebuild.advance(db, rid, batch)
+            rid = result["rebuild_id"]
+        else:
+            try:
+                remote[sd] = peer.rebuild_step(
+                    _remote_base(sd), sd, {"rebuild_id": rid, "batch_size": batch}
+                )
+            except peer.PeerError as exc:
+                raise orchestrator.ReconcileError(
+                    "peer_unavailable", f"{sd} 边重建推进失败：{exc}", status_code=502
+                ) from exc
+    if not result and len(remote) == 1:
+        only = next(iter(remote.values()))
+        only.setdefault("ok", True)
+        return only
+    if remote:
+        result["remote"] = remote
+        result["sides"] = {settings.role: _step_brief(result), **{k: _step_brief(v) for k, v in remote.items()}}
+    result.setdefault("ok", True)
+    return result
+
+
+def _step_brief(d: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "rebuild_id": d.get("rebuild_id") or d.get("id"),
+        "status": d.get("status"),
+        "phase": d.get("phase"),
+        "reads": d.get("reads"),
+        "last_step_reads": d.get("last_step_reads"),
+        "progress": d.get("progress"),
+    }
+
+
+@app.get("/digest/rebuilds", tags=["25-摘要重建"], summary="重建任务列表")
+def digest_rebuild_list(limit: int = Query(50, ge=1, le=200)):
+    return {"ok": True, "role": settings.role, "rebuilds": rebuild.list_jobs(db, limit)}
+
+
+@app.get("/digest/rebuild/{rebuild_id}", tags=["25-摘要重建"], summary="查询重建进度（重启后凭重建号继续前先查它）")
+def digest_rebuild_status(rebuild_id: str):
+    job = rebuild.load_job(db, rebuild_id)
+    if job is None:
+        return JSONResponse(
+            status_code=404,
+            content={"ok": False, "error": "rebuild_not_found", "rebuild_id": rebuild_id},
+        )
+    return {"ok": True, **job}
+
+
+@app.get("/digest/rebuild/{rebuild_id}/status", tags=["25-摘要重建"], include_in_schema=False)
+def digest_rebuild_status_alias(rebuild_id: str):
+    return digest_rebuild_status(rebuild_id)
+
+
+@app.get("/digest/rebuild/{rebuild_id}/progress", tags=["25-摘要重建"], include_in_schema=False)
+def digest_rebuild_progress_alias(rebuild_id: str):
+    job = rebuild.load_job(db, rebuild_id)
+    if job is None:
+        return JSONResponse(status_code=404, content={"ok": False, "error": "rebuild_not_found"})
+    return {"ok": True, "rebuild_id": job["rebuild_id"], "progress": job["progress"], **job["progress"]}
+
+
+@app.post("/digest/rebuild/{rebuild_id}/progress", tags=["25-摘要重建"], include_in_schema=False)
+def digest_rebuild_progress_advance(rebuild_id: str, body: dict | None = Body(None)):
+    body = body or {}
+    return _do_step(rebuild_id, _pick_batch(body), body.get("side"), body)
+
+
+@app.post("/digest/rebuild/{rebuild_id}/run-step", tags=["25-摘要重建"], include_in_schema=False)
+def digest_rebuild_run_step(rebuild_id: str, body: dict | None = Body(None)):
+    body = body or {}
+    return _do_step(rebuild_id, _pick_batch(body), body.get("side"), body)
+
+
+@app.post("/digest/rebuild/{rebuild_id}/step-next", tags=["25-摘要重建"], include_in_schema=False)
+def digest_rebuild_step_next(rebuild_id: str, body: dict | None = Body(None)):
+    body = body or {}
+    return _do_step(rebuild_id, _pick_batch(body), body.get("side"), body)
+
+
+@app.post("/digest/rebuild/{rebuild_id}/activate", tags=["25-摘要重建"], summary="启用新摘要：必要时先补齐剩余步，再原子追平换世代（内部每步≤64）")
+def digest_rebuild_activate(rebuild_id: str, body: dict | None = Body(None)):
+    # 一路推进到启用；每个内部 chunk 仍严格 <=64，响应附 run_steps 与每步读数
+    return rebuild.run_to_completion(db, rebuild_id)
+
+
+@app.post("/digest/rebuild/{rebuild_id}/finish", tags=["25-摘要重建"], summary="连续推进到完成并启用（每个内部步仍≤64）")
+def digest_rebuild_finish(rebuild_id: str, body: dict | None = Body(None)):
+    return rebuild.run_to_completion(db, rebuild_id)
+
+
+@app.post("/digest/rebuild/{rebuild_id}/complete", tags=["25-摘要重建"], include_in_schema=False)
+def digest_rebuild_complete(rebuild_id: str, body: dict | None = Body(None)):
+    return rebuild.run_to_completion(db, rebuild_id)
+
+
+@app.post("/digest/rebuild/{rebuild_id}/run", tags=["25-摘要重建"], include_in_schema=False)
+def digest_rebuild_run(rebuild_id: str, body: dict | None = Body(None)):
+    return rebuild.run_to_completion(db, rebuild_id)
+
+
+@app.post("/digest/rebuild/{rebuild_id}/run-all", tags=["25-摘要重建"], include_in_schema=False)
+def digest_rebuild_run_all(rebuild_id: str, body: dict | None = Body(None)):
+    return rebuild.run_to_completion(db, rebuild_id)
+
+
+@app.post("/digest/rebuild/{rebuild_id}/enable", tags=["25-摘要重建"], include_in_schema=False)
+def digest_rebuild_enable(rebuild_id: str, body: dict | None = Body(None)):
+    return rebuild.run_to_completion(db, rebuild_id)
+
+
+@app.post("/digest/rebuild/{rebuild_id}/commit", tags=["25-摘要重建"], include_in_schema=False)
+def digest_rebuild_commit(rebuild_id: str, body: dict | None = Body(None)):
+    return rebuild.run_to_completion(db, rebuild_id)
+
+
+@app.post("/digest/rebuild/{rebuild_id}/cancel", tags=["25-摘要重建"], summary="中止重建（保留冻结原摘要，核对恢复用旧摘要）")
+def digest_rebuild_cancel(rebuild_id: str):
+    return rebuild.abort(db, rebuild_id)
+
+
+@app.post("/digest/rebuild/{rebuild_id}/abort", tags=["25-摘要重建"], include_in_schema=False)
+def digest_rebuild_abort(rebuild_id: str):
+    return rebuild.abort(db, rebuild_id)
+
+
+# 无路径号的启动/跑完别名
+@app.post("/digest/rebuild", tags=["25-摘要重建"], include_in_schema=False)
+def digest_rebuild_bare_start(request: Request, body: dict | None = Body(None)):
+    return digest_rebuild_start(body, request.query_params.get("side"))
+
+
+@app.post("/digest/rebuilds", tags=["25-摘要重建"], include_in_schema=False)
+def digest_rebuilds_start(body: dict | None = Body(None)):
+    return digest_rebuild_start(body, None)
+
+
+@app.post("/digests/rebuild/start", tags=["25-摘要重建"], include_in_schema=False)
+def digests_rebuild_start(body: dict | None = Body(None)):
+    return digest_rebuild_start(body, None)
+
+
+@app.post("/digests/rebuild", tags=["25-摘要重建"], include_in_schema=False)
+def digests_rebuild_bare(body: dict | None = Body(None)):
+    return digest_rebuild_start(body, None)
+
+
+@app.post("/admin/digest/rebuild/start", tags=["25-摘要重建"], include_in_schema=False)
+def admin_digest_rebuild_start(body: dict | None = Body(None)):
+    return digest_rebuild_start(body, None)
+
+
+@app.post("/digest/rebuild/finish", tags=["25-摘要重建"], include_in_schema=False)
+def digest_rebuild_finish_flat(body: dict | None = Body(None)):
+    body = body or {}
+    rid = _pick_rid(body)
+    if not rid:
+        return JSONResponse(status_code=400, content={"ok": False, "error": "rebuild_id_required"})
+    return rebuild.run_to_completion(db, rid)
+
+
+@app.post("/digest/rebuild/advance", tags=["25-摘要重建"], include_in_schema=False)
+def digest_rebuild_advance_flat(request: Request, body: dict | None = Body(None), rebuild_id: str | None = Query(None)):
+    body = body or {}
+    rid = _pick_rid(body, rebuild_id, request.query_params.get("rid"))
+    return _do_step(rid, _pick_batch(body), body.get("side") or request.query_params.get("side"), body)
+
+
+@app.put("/digest/rebuild/{rebuild_id}/step", tags=["25-摘要重建"], include_in_schema=False)
+def digest_rebuild_step_put(rebuild_id: str, body: dict | None = Body(None)):
+    body = body or {}
+    return _do_step(rebuild_id, _pick_batch(body), body.get("side"), body)
+
+
+# 注意：这个通配 POST 必须在所有 /digest/rebuild/<静态段> 路由之后注册，
+# 否则会把 /step /finish /advance 等吞成 rebuild_id。
+@app.post("/digest/rebuild/{rebuild_id}", tags=["25-摘要重建"], summary="凭重建号推进一步（POST 资源根，等价 /step）")
+def digest_rebuild_post_root(rebuild_id: str, request: Request, body: dict | None = Body(None)):
+    body = body or {}
+    # 双保险：万一静态路由顺序变化，保留字也分派到对应动作
+    if rebuild_id in ("step", "advance", "next"):
+        rid = _pick_rid(body, request.query_params.get("rebuild_id"))
+        return _do_step(rid, _pick_batch(body), body.get("side"), body)
+    if rebuild_id in ("finish", "complete", "run", "run-all", "enable", "activate"):
+        rid = _pick_rid(body, request.query_params.get("rebuild_id"))
+        if not rid:
+            return JSONResponse(status_code=400, content={"ok": False, "error": "rebuild_id_required"})
+        return rebuild.run_to_completion(db, rid)
+    return _do_step(rebuild_id, _pick_batch(body), body.get("side") or request.query_params.get("side"), body)
+
+
+# 复数资源 /digest/rebuilds/{id}/... 与 /digests/rebuild/... 、/api 前缀别名
+@app.post("/digest/rebuilds/{rebuild_id}/step", tags=["25-摘要重建"], include_in_schema=False)
+def digest_rebuilds_item_step(rebuild_id: str, body: dict | None = Body(None)):
+    body = body or {}
+    return _do_step(rebuild_id, _pick_batch(body), body.get("side"), body)
+
+
+@app.get("/digest/rebuilds/{rebuild_id}", tags=["25-摘要重建"], include_in_schema=False)
+def digest_rebuilds_item_get(rebuild_id: str):
+    return digest_rebuild_status(rebuild_id)
+
+
+@app.post("/digest/rebuilds/{rebuild_id}/advance", tags=["25-摘要重建"], include_in_schema=False)
+def digest_rebuilds_item_advance(rebuild_id: str, body: dict | None = Body(None)):
+    body = body or {}
+    return _do_step(rebuild_id, _pick_batch(body), body.get("side"), body)
+
+
+@app.post("/digests/rebuild/{rebuild_id}/step", tags=["25-摘要重建"], include_in_schema=False)
+def digests_rebuild_item_step(rebuild_id: str, body: dict | None = Body(None)):
+    body = body or {}
+    return _do_step(rebuild_id, _pick_batch(body), body.get("side"), body)
+
+
+@app.get("/digests/rebuild/{rebuild_id}", tags=["25-摘要重建"], include_in_schema=False)
+def digests_rebuild_item_get(rebuild_id: str):
+    return digest_rebuild_status(rebuild_id)
+
+
+@app.post("/digests/rebuild/{rebuild_id}/finish", tags=["25-摘要重建"], include_in_schema=False)
+def digests_rebuild_item_finish(rebuild_id: str):
+    return rebuild.run_to_completion(db, rebuild_id)
+
+
+@app.post("/api/digest/rebuild/start", tags=["25-摘要重建"], include_in_schema=False)
+def api_digest_rebuild_start(body: dict | None = Body(None)):
+    return digest_rebuild_start(body, None)
+
+
+@app.post("/api/digest/rebuild/step", tags=["25-摘要重建"], include_in_schema=False)
+def api_digest_rebuild_step(request: Request, body: dict | None = Body(None)):
+    body = body or {}
+    rid = _pick_rid(body, request.query_params.get("rebuild_id"))
+    return _do_step(rid, _pick_batch(body), body.get("side"), body)
+
+
+@app.post("/api/digest/rebuild/{rebuild_id}/step", tags=["25-摘要重建"], include_in_schema=False)
+def api_digest_rebuild_item_step(rebuild_id: str, body: dict | None = Body(None)):
+    body = body or {}
+    return _do_step(rebuild_id, _pick_batch(body), body.get("side"), body)
+
+
+@app.get("/api/digest/rebuild/{rebuild_id}", tags=["25-摘要重建"], include_in_schema=False)
+def api_digest_rebuild_get(rebuild_id: str):
+    return digest_rebuild_status(rebuild_id)
+
+
+@app.get("/digest/start/root", tags=["25-摘要重建"], include_in_schema=False)
+def digest_start_root(rebuild_id: str | None = Query(None)):
+    node = rebuild.read_original_node(db, rebuild_id, 0, "")
+    return {"role": settings.role, "view": "original_at_start", "node": node, "reads": 1}
+
+
+# 连字符风格 /digest-rebuild/* 别名
+@app.post("/digest-rebuild/start", tags=["25-摘要重建"], include_in_schema=False)
+def hyphen_rebuild_start(body: dict | None = Body(None)):
+    return digest_rebuild_start(body, None)
+
+
+@app.post("/digest-rebuild/step", tags=["25-摘要重建"], include_in_schema=False)
+def hyphen_rebuild_step(request: Request, body: dict | None = Body(None)):
+    body = body or {}
+    rid = _pick_rid(body, request.query_params.get("rebuild_id"))
+    return _do_step(rid, _pick_batch(body), body.get("side"), body)
+
+
+@app.post("/digest-rebuild/{rebuild_id}/step", tags=["25-摘要重建"], include_in_schema=False)
+def hyphen_rebuild_item_step(rebuild_id: str, body: dict | None = Body(None)):
+    body = body or {}
+    return _do_step(rebuild_id, _pick_batch(body), body.get("side"), body)
+
+
+@app.get("/digest-rebuild/{rebuild_id}", tags=["25-摘要重建"], include_in_schema=False)
+def hyphen_rebuild_get(rebuild_id: str):
+    return digest_rebuild_status(rebuild_id)
+
+
+@app.post("/digest-rebuild/{rebuild_id}/finish", tags=["25-摘要重建"], include_in_schema=False)
+def hyphen_rebuild_finish(rebuild_id: str):
+    return rebuild.run_to_completion(db, rebuild_id)
+
+
+# 开工时原摘要（冻结副本）的显式查询路径
+@app.get("/digest/original", tags=["25-摘要重建"], include_in_schema=False)
+def digest_original_shorthand(rebuild_id: str | None = Query(None)):
+    node = rebuild.read_original_node(db, rebuild_id, 0, "")
+    return {"role": settings.role, "view": "original_at_start", "node": node, "reads": 1}
+
+
+@app.get("/digest/original/root", tags=["25-摘要重建"], summary="查看某次重建开工时冻结的原根摘要（默认最近一次）")
+def digest_original_root(rebuild_id: str | None = Query(None)):
+    node = rebuild.read_original_node(db, rebuild_id, 0, "")
+    return {"role": settings.role, "view": "original_at_start", "node": node, "reads": 1}
+
+
+@app.get("/digest/original/product/{product_id}", tags=["25-摘要重建"], summary="开工时该商品的原摘要路径（冻结）")
+def digest_original_product(product_id: int = Path(..., ge=1, le=PRODUCT_MAX), rebuild_id: str | None = Query(None)):
+    key = digests.slot_hex(product_id)
+    nodes = [
+        rebuild.read_original_node(db, rebuild_id, 3, key),
+        rebuild.read_original_node(db, rebuild_id, 2, key[:2]),
+        rebuild.read_original_node(db, rebuild_id, 1, key[0]),
+        rebuild.read_original_node(db, rebuild_id, 0, ""),
+    ]
+    return {"role": settings.role, "view": "original_at_start", "product_id": product_id, "slot_hex": key, "nodes": nodes}
+
+
+@app.get("/digest/rebuild/{rebuild_id}/original/root", tags=["25-摘要重建"], include_in_schema=False)
+def digest_rebuild_original_root(rebuild_id: str):
+    node = rebuild.read_original_node(db, rebuild_id, 0, "")
+    return {"role": settings.role, "view": "original_at_start", "rebuild_id": rebuild_id, "node": node}
 
 
 # ---------------------------------------------------------------- products
@@ -336,6 +931,44 @@ def internal_freshness(since_user_seq: int = Query(0)):
     return service.freshness(db, since_user_seq)
 
 
+@app.get("/internal/digest/status", tags=["90-内部"], include_in_schema=False)
+def internal_digest_status():
+    return rebuild.current_status(db)
+
+
+@app.post("/internal/digest/rebuild/start", tags=["90-内部"], include_in_schema=False)
+def internal_digest_rebuild_start(body: dict[str, Any] = Body(...)):
+    return rebuild.start_rebuild(
+        db,
+        rebuild_id=body.get("rebuild_id"),
+        batch_size=body.get("batch_size"),
+        reason=body.get("reason"),
+    )
+
+
+@app.post("/internal/digest/rebuild/step", tags=["90-内部"], include_in_schema=False)
+def internal_digest_rebuild_step(body: dict[str, Any] = Body(...)):
+    return rebuild.advance(db, body.get("rebuild_id"), body.get("batch_size"))
+
+
+@app.post("/internal/digest/fence", tags=["90-内部"], include_in_schema=False)
+def internal_digest_fence(body: dict[str, Any] = Body(default={})):
+    st = rebuild.current_status(db)
+    expected = body.get("digest_epoch") or body.get("epoch") or body.get("digest_generation")
+    try:
+        expected_i = int(expected) if expected is not None else None
+    except (TypeError, ValueError):
+        expected_i = None
+    if st["digest_state"] == "rebuilding":
+        return JSONResponse(status_code=503, content={"ok": False, "error": "digest_unavailable", **st})
+    if expected_i is not None and expected_i != st["digest_epoch"]:
+        return JSONResponse(
+            status_code=409,
+            content={"ok": False, "error": "digest_generation_stale", "expected": expected_i, **st},
+        )
+    return {"ok": True, **st}
+
+
 # ---------------------------------------------------------------- internal: snapshots
 @app.post("/internal/snapshots", tags=["90-内部"], include_in_schema=False)
 def open_snapshot():
@@ -412,23 +1045,63 @@ def internal_get_order(order_id: str):
 
 
 # ---------------------------------------------------------------- reconcile
-@app.post("/reconcile", tags=["20-核对发单"], summary="核对两边摘要；差异≤3 找齐并发新单（返回实读数，预算512）")
-def reconcile_post(body: dict[str, Any] | None = Body(None)):
+_GENERATION_BODY_KEYS = (
+    "digest_generation", "generation", "digest_epoch", "epoch",
+    "digest_token", "token", "digest_version", "dg", "if_digest_generation",
+    "digest_id", "digest_revision", "digest_rev", "expected_generation",
+    "expected_digest_generation", "read_generation",
+)
+_GENERATION_HEADERS = ("x-digest-generation", "x-digest-epoch", "digest-generation", "if-digest-generation")
+
+
+def _extract_generation(
+    request: Request | None = None,
+    body: dict[str, Any] | None = None,
+    query_value: Any = None,
+) -> Any:
+    if query_value is not None:
+        return query_value
+    if request is not None:
+        qp = request.query_params
+        for k in _GENERATION_BODY_KEYS:
+            if qp.get(k) is not None:
+                return qp.get(k)
+        for h in _GENERATION_HEADERS:
+            if request.headers.get(h) is not None:
+                return request.headers.get(h)
+    if body:
+        for k in _GENERATION_BODY_KEYS:
+            if body.get(k) is not None:
+                return body.get(k)
+    return None
+
+
+@app.post("/reconcile", tags=["20-核对发单"], summary="核对两边摘要；差异≤3 找齐并发新单（重建中报 digest_unavailable；预算512）")
+def reconcile_post(request: Request, body: dict[str, Any] | None = Body(None)):
     issue = True
     if body and body.get("issue") is False:
         issue = False
-    return orchestrator.run_reconcile(issue=issue)
+    gen = _extract_generation(request, body)
+    return orchestrator.run_reconcile(issue=issue, expected_generation=gen)
 
 
 @app.get("/reconcile", tags=["20-核对发单"], summary="同 POST /reconcile（GET 便于浏览器/演练）")
-def reconcile_get(issue: bool = Query(True)):
-    return orchestrator.run_reconcile(issue=issue)
+def reconcile_get(
+    request: Request,
+    issue: bool = Query(True),
+    digest_generation: str | None = Query(default=None),
+    generation: str | None = Query(default=None),
+):
+    gen = _extract_generation(request, None, digest_generation or generation)
+    return orchestrator.run_reconcile(issue=issue, expected_generation=gen)
 
 
 @app.post("/verify", tags=["20-核对发单"], summary="/reconcile 的别名")
-def verify_alias(body: dict | None = Body(None)):
+def verify_alias(request: Request, body: dict | None = Body(None)):
     issue = not (body and body.get("issue") is False)
-    return orchestrator.run_reconcile(issue=issue)
+    return orchestrator.run_reconcile(
+        issue=issue, expected_generation=_extract_generation(request, body)
+    )
 
 
 @app.post("/check", tags=["20-核对发单"], include_in_schema=False)
@@ -463,9 +1136,11 @@ def list_orders(limit: int = Query(50, ge=1, le=500)):
 
 
 @app.post("/orders", tags=["20-核对发单"], summary="POST /orders 等价于 /reconcile（核对并发新单）")
-def create_order_alias(body: dict[str, Any] | None = Body(None)):
+def create_order_alias(request: Request, body: dict[str, Any] | None = Body(None)):
     issue = not (body and body.get("issue") is False)
-    return orchestrator.run_reconcile(issue=issue)
+    return orchestrator.run_reconcile(
+        issue=issue, expected_generation=_extract_generation(request, body)
+    )
 
 
 @app.get("/orders/latest", tags=["30-单据"], summary="最新/当前原单及名单")
@@ -637,6 +1312,24 @@ def drill_fail_order():
         return peer._request("POST", f"{settings.central_url}/drill/fail-next-order", side="central")
     orders.arm_fail_next_order(db)
     return {"ok": True, "armed": True, "role": "central", "message": "下一次发单将失败一次，且原单/名单保留"}
+
+
+@app.post("/drill/corrupt-digest", tags=["70-故障演练"], summary="演练：人为损坏本边摘要（缺项/哈希错误），不动商品实价与流水")
+def drill_corrupt_digest(body: dict[str, Any] | None = Body(None)):
+    body = body or {}
+    return rebuild.corrupt_active_digest(
+        db,
+        product_ids=body.get("product_ids") or body.get("ids"),
+        count=int(body.get("count", 3) or 3),
+        mode=str(body.get("mode", "mixed")),
+        corrupt_root=bool(body.get("corrupt_root", False)),
+    )
+
+
+@app.post("/drill/fail-next-rebuild-step", tags=["70-故障演练"], summary="武装下一次重建推进失败（验证进度保留、可凭重建号重试）")
+def drill_fail_rebuild_step(body: dict[str, Any] | None = Body(None)):
+    rid = (body or {}).get("rebuild_id")
+    return rebuild.arm_fail_next_step(db, rid)
 
 
 # ---------------------------------------------------------------- cashier
